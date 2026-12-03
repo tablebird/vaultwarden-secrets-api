@@ -155,6 +155,40 @@ func (h *Handler) GetSecret(c *fiber.Ctx) error {
 	})
 }
 
+// GetSecretByID handles GET /secret/id/:uuid. It addresses the cipher directly
+// so a caller can bypass ambiguous or unusual item names.
+func (h *Handler) GetSecretByID(c *fiber.Ctx) error {
+	denyCaching(c)
+
+	raw := strings.TrimSpace(c.Params("uuid"))
+	parsed, err := uuid.Parse(raw)
+	if err != nil {
+		logger.Warn.Printf("Invalid cipher UUID from IP: %s", realip.FromCtx(c))
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+			"error": "invalid cipher id",
+		})
+	}
+	id := parsed.String()
+
+	filter, ok := h.prepareFilters(c, id)
+	if !ok {
+		return nil
+	}
+
+	value, err := h.vaultClient.GetSecretByID(id, filter)
+	if err != nil {
+		logSecretLookupFailure(c, id, err)
+		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{
+			"error": "secret not found",
+		})
+	}
+
+	return c.JSON(fiber.Map{
+		"id":    id,
+		"value": value,
+	})
+}
+
 // GetTOTP handles GET /totp/:name. It returns the current code generated from
 // the item's TOTP seed, without ever exposing the seed itself.
 func (h *Handler) GetTOTP(c *fiber.Ctx) error {

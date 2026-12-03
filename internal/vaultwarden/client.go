@@ -353,12 +353,11 @@ func (c *Client) visibleCount(filter SecretFilter) int {
 	return n
 }
 
-// GetTOTPByID generates a TOTP code for a cipher addressed by its UUID.
-// This bypasses name matching entirely: a renamed item, a duplicate name or a
-// name containing punctuation still resolves to exactly one vault item.
-func (c *Client) GetTOTPByID(id string, filter SecretFilter) (TOTPCode, error) {
+// findItemByID resolves a cipher by UUID, bypassing name matching entirely.
+// Callers do not hold c.mu.
+func (c *Client) findItemByID(id string, filter SecretFilter) (DecryptedItem, error) {
 	if id == "" {
-		return TOTPCode{}, fmt.Errorf("cipher id cannot be empty")
+		return DecryptedItem{}, fmt.Errorf("cipher id cannot be empty")
 	}
 
 	c.mu.RLock()
@@ -366,7 +365,7 @@ func (c *Client) GetTOTPByID(id string, filter SecretFilter) (TOTPCode, error) {
 
 	item, ok := c.items[strings.ToLower(id)]
 	if !ok {
-		return TOTPCode{}, &SecretLookupError{
+		return DecryptedItem{}, &SecretLookupError{
 			byID:    true,
 			id:      id,
 			cached:  len(c.items),
@@ -374,13 +373,31 @@ func (c *Client) GetTOTPByID(id string, filter SecretFilter) (TOTPCode, error) {
 		}
 	}
 	if !matchesSecretFilter(item, filter) {
-		return TOTPCode{}, &SecretLookupError{
+		return DecryptedItem{}, &SecretLookupError{
 			byID:    true,
 			id:      id,
 			inCache: true,
 			cached:  len(c.items),
 			visible: c.visibleCount(filter),
 		}
+	}
+	return item, nil
+}
+
+// GetSecretByID retrieves a decrypted secret by cipher UUID.
+func (c *Client) GetSecretByID(id string, filter SecretFilter) (string, error) {
+	item, err := c.findItemByID(id, filter)
+	if err != nil {
+		return "", err
+	}
+	return extractSecret(item), nil
+}
+
+// GetTOTPByID generates a TOTP code for a cipher addressed by its UUID.
+func (c *Client) GetTOTPByID(id string, filter SecretFilter) (TOTPCode, error) {
+	item, err := c.findItemByID(id, filter)
+	if err != nil {
+		return TOTPCode{}, err
 	}
 	return generateTOTPForItem(item)
 }

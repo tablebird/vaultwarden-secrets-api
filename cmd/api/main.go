@@ -148,6 +148,7 @@ func main() {
 	}))
 	api.Use(auth.Middleware(auth.NewStore(cfg.APIKeys)))
 
+	api.Get("/secret/id/:uuid", h.GetSecretByID)
 	api.Get("/secret/:name", h.GetSecret)
 	api.Get("/totp/id/:uuid", h.GetTOTPByID)
 	api.Get("/totp/:name", h.GetTOTP)

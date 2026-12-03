@@ -23,6 +23,7 @@ func TestIsSecretPath(t *testing.T) {
 		{"/SECRET/db", true},
 		{"/sEcReT/db", true},
 		{"/secret/", true},
+		{"/secret/id/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", true},
 		{"/totp/db", true},
 		{"/TOTP/db", true},
 		{"/totp/", true},
@@ -53,6 +54,7 @@ func TestSecretResponsesAreNotCompressed(t *testing.T) {
 	// Long enough that compression is worth applying.
 	body := strings.Repeat("secret-value-", 200)
 	app.Get("/secret/:name", func(c *fiber.Ctx) error { return c.SendString(body) })
+	app.Get("/secret/id/:uuid", func(c *fiber.Ctx) error { return c.SendString(body) })
 	app.Get("/totp/:name", func(c *fiber.Ctx) error { return c.SendString(body) })
 	app.Get("/health", func(c *fiber.Ctx) error { return c.SendString(body) })
 
@@ -64,6 +66,7 @@ func TestSecretResponsesAreNotCompressed(t *testing.T) {
 		{"lowercase secret", "/secret/db", false},
 		{"capitalised secret", "/Secret/db", false},
 		{"uppercase secret", "/SECRET/db", false},
+		{"secret by uuid route", "/secret/id/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", false},
 		{"totp route", "/totp/db", false},
 		{"uppercase totp route", "/TOTP/db", false},
 		{"non-secret route still compresses", "/health", true},

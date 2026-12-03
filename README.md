@@ -119,7 +119,7 @@ You can also use **custom fields** or **notes** — the API returns the most rel
 
 The built-in web-vault field is stored as `login.totp` inside the encrypted cipher. The API decrypts it with the cipher's own key (unwrapped using the user or organization key) and generates a standard RFC 6238 code.
 
-If the name is ambiguous, unusual, or simply doesn't match, address the cipher by UUID instead: open the item in the web vault and copy the UUID from the address bar (`/vault?id=<uuid>`), then call `GET /totp/id/<uuid>`. This bypasses name matching entirely — the response contains the current code, not the seed.
+If a name is ambiguous, unusual, or simply doesn't match, address the cipher by UUID instead: open the item in the web vault and copy the UUID from the address bar (`/vault?id=<uuid>`). `GET /secret/id/<uuid>` returns the secret and `GET /totp/id/<uuid>` returns the current code. Both bypass name matching entirely, and neither response contains a TOTP seed.
 
 > **Tip:** Name your items exactly like you'd name environment variables. It makes the mental mapping easy: `DATABASE_URL` in Vaultwarden = `DATABASE_URL` in your app.
 
@@ -131,6 +131,7 @@ If the name is ambiguous, unusual, or simply doesn't match, address the cipher b
 |--------|------|------|-------------|
 | `GET` | `/health` | No | Health check |
 | `GET` | `/secret/:name` | API Key | Fetch a secret by name |
+| `GET` | `/secret/id/:uuid` | API Key | Fetch a secret, addressing the cipher by UUID |
 | `GET` | `/totp/:name` | API Key | Generate the current TOTP code for a login item |
 | `GET` | `/totp/id/:uuid` | API Key | Generate the current TOTP code, addressing the cipher by UUID |
 | `POST` | `/refresh` | API Key | Force vault re-sync |
@@ -338,7 +339,7 @@ resp, _ := http.DefaultClient.Do(req)
 - **No capabilities** (`cap_drop: ALL`)
 - **Security headers** via Helmet middleware
 - **Spoof-resistant client IP** — see [Client IP behind a proxy](#client-ip-behind-a-proxy)
-- **No caching or compression of secret responses** — `GET /secret/:name` and `GET /totp/:name` answers carry `Cache-Control: no-store` and are excluded from response compression, so a secret or code is neither storable by an intermediary nor measurable through compressed length
+- **No caching or compression of secret responses** — all `/secret/...` and `/totp/...` answers carry `Cache-Control: no-store` and are excluded from response compression, so a secret or code is neither storable by an intermediary nor measurable through compressed length
 - **TOTP seeds stay encrypted at rest** — the decrypted seed is only held in memory to generate a code on demand; the response contains the short-lived code, never the seed. Keep the API host's clock in sync (NTP), otherwise generated codes will drift from the service you are logging into
 - **No secret values in logs** — secret values and TOTP codes are never written to logs at any level; vault items are referenced by UUID
 - **Secret names can appear in request-path logs** — several default-level paths log the requested URL or name for `GET /api/secret/:name`: the blocked-IP warning from the IP whitelist, the error handler's log for unmatched routes, and the failed-lookup warning below. Values are still never logged
@@ -596,7 +597,7 @@ However, for each dimension (organization | collection | folder) you can only fi
 | `secret not found` | Item name doesn't match, the item is in the trash, or it's out of the key's scope | **The server log says which** — see [Diagnosing a failed secret lookup](#diagnosing-a-failed-secret-lookup). The response is identical for every cause by design |
 | `secret not found` on `/totp/:name`, log says `item has no TOTP secret` | The item exists but the cached copy has no seed. With `DEBUG=true`, the sync log says whether `login.totp` was absent | Add the seed to the item's built-in TOTP field in Vaultwarden, then call `POST /refresh` or wait for the next sync |
 | log says `cipher <id> has no totp field in the sync response` | The sync JSON has no `login.totp` for that item — the seed is not in the built-in TOTP field | Re-save the item in the official web vault so the built-in TOTP field is populated, then `POST /refresh` |
-| log says `no item by that name anywhere in the vault` | The requested path name matched none of the visible items (the domain isn't the item name, the name changed, it's in the trash, or `STRICT_SECRET_MATCH` rejected a partial match). With `DEBUG=true` the log lists a few similarly named items | Use the exact item name from the web vault, or bypass names entirely with `GET /totp/id/<uuid>` |
+| log says `no item by that name anywhere in the vault` | The requested path name matched none of the visible items (the domain isn't the item name, the name changed, it's in the trash, or `STRICT_SECRET_MATCH` rejected a partial match). With `DEBUG=true` the log lists a few similarly named items | Use the exact item name from the web vault, or bypass names entirely with `GET /secret/id/<uuid>` / `GET /totp/id/<uuid>` |
 | log says `no item with cipher UUID <uuid> in the vault cache` | The UUID is not among the decrypted, non-trashed ciphers — it may be an org/collection ID, an item from another account, or a cipher that failed to decrypt. With `DEBUG=true` look for `Skipping trashed cipher <id>`, `No org key for cipher <id>` or `Failed to decrypt cipher <id>` | Copy the UUID from the item's own edit page (`/vault?id=<uuid>`), restore it from trash if needed, or fix the org/decryption failure shown in the log |
 | every login item logs `has no totp field in the sync response` | The server's `/api/sync` payload has no `totp` key in `login`. Vaultwarden does not strip this field, so the stored cipher itself lacks it — usually the item is not a Login type | With `DEBUG=true`, read the `Sync login key shapes (names only)` line: it lists the actual keys the server sent. Re-open the item in the web vault, confirm its type is **Login** and the seed is in the built-in **Authenticator key (TOTP)** field, save, then `POST /refresh` |
 | TOTP codes are rejected by the target site | Clock drift, or a non-default `algorithm` / `digits` / `period` not encoded in the seed | Enable NTP on the API host; for non-default parameters store the seed as an `otpauth://totp/...` URI with those query params |

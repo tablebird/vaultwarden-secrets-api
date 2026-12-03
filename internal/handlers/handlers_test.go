@@ -924,3 +924,47 @@ func TestGetTOTPByID(t *testing.T) {
 		}
 	}
 }
+
+func TestGetSecretByID(t *testing.T) {
+	const (
+		fullKey = "full-access-key-for-getsecretbyid-test-0000"
+		id      = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	)
+	items := map[string]vaultwarden.DecryptedItem{
+		id: {ID: id, Name: "GitHub / login", Password: "s3cret"},
+	}
+	h := NewHandler(vaultwarden.NewClient(nil, 0, vaultwarden.WithState(items, testNameMaps())))
+	app := fiber.New()
+	app.Use(auth.Middleware(auth.NewStore([]auth.APIKey{{Name: "full", Key: fullKey}})))
+	app.Get("/secret/id/:uuid", h.GetSecretByID)
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/secret/id/"+id, nil)
+	req.Header.Set("Authorization", "Bearer "+fullKey)
+	resp, err := app.Test(req, -1)
+	if err != nil {
+		t.Fatalf("app.Test: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("status = %d, body = %s", resp.StatusCode, body)
+	}
+
+	var body struct {
+		ID    string `json:"id"`
+		Value string `json:"value"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if body.ID != id || body.Value != "s3cret" {
+		t.Errorf("response = %+v, want the secret of %s", body, id)
+	}
+
+	if got := mustReadBody(t, app, fullKey, "/secret/id/not-a-uuid"); !strings.Contains(string(got), "invalid cipher id") {
+		t.Errorf("body = %s, want invalid cipher id", got)
+	}
+	if got := mustReadBody(t, app, fullKey, "/secret/id/00000000-0000-4000-8000-000000000000"); !strings.Contains(string(got), "secret not found") {
+		t.Errorf("body = %s, want secret not found", got)
+	}
+}

@@ -1182,3 +1182,32 @@ func TestGetTOTPByID(t *testing.T) {
 		t.Errorf("diagnosis = %q, want a UUID-specific reason", lookupErr.Diagnosis())
 	}
 }
+
+func TestGetSecretByID(t *testing.T) {
+	t.Parallel()
+
+	const id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	items := map[string]DecryptedItem{
+		id: {ID: id, Name: "weird name / with spaces", Password: "s3cret"},
+	}
+	c := NewClient(nil, 0, WithState(items, emptySyncNameMaps()))
+
+	got, err := c.GetSecretByID(strings.ToUpper(id), SecretFilter{})
+	if err != nil {
+		t.Fatalf("GetSecretByID: %v", err)
+	}
+	if got != "s3cret" {
+		t.Errorf("secret = %q, want s3cret", got)
+	}
+
+	_, err = c.GetSecretByID("00000000-0000-4000-8000-000000000000", SecretFilter{})
+	var lookupErr *SecretLookupError
+	if !errors.As(err, &lookupErr) || !strings.Contains(lookupErr.Diagnosis(), "no item with cipher UUID") {
+		t.Fatalf("miss error = %v, want a UUID-specific SecretLookupError", err)
+	}
+
+	_, err = c.GetSecretByID(id, SecretFilter{ItemID: "00000000-0000-4000-8000-000000000000"})
+	if !errors.As(err, &lookupErr) || !strings.Contains(lookupErr.Diagnosis(), "outside this key's scope") {
+		t.Fatalf("filtered error = %v, want a scope-specific SecretLookupError", err)
+	}
+}
