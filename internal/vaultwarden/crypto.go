@@ -392,6 +392,37 @@ func DecryptOrgKey(encryptedOrgKey string, privateKey *rsa.PrivateKey) (Symmetri
 	}, nil
 }
 
+// UnwrapCipherKey decrypts a cipher's own key. Every Bitwarden cipher is
+// encrypted with a unique random key, which is itself encrypted with the
+// user's symmetric key (personal item) or the organization key (org item).
+// Decrypting a cipher without unwrapping this key first fails MAC verification
+// on the very first field, even though the vault key itself is correct.
+//
+// The wrapped value is a normal AES-CBC-HMAC EncString carrying 64 bytes:
+// encKey(32) || macKey(32).
+func UnwrapCipherKey(wrapped string, vaultKey SymmetricKey) (SymmetricKey, error) {
+	if strings.TrimSpace(wrapped) == "" {
+		return SymmetricKey{}, errors.New("cipher key is empty")
+	}
+
+	cs, err := ParseCipherString(wrapped)
+	if err != nil {
+		return SymmetricKey{}, fmt.Errorf("parse cipher key: %w", err)
+	}
+	decrypted, err := cs.Decrypt(vaultKey)
+	if err != nil {
+		return SymmetricKey{}, fmt.Errorf("decrypt cipher key: %w", err)
+	}
+	if len(decrypted) != 64 {
+		return SymmetricKey{}, fmt.Errorf("unexpected cipher key length: %d (expected 64)", len(decrypted))
+	}
+
+	return SymmetricKey{
+		EncKey: decrypted[:32],
+		MacKey: decrypted[32:],
+	}, nil
+}
+
 // pkcs7Unpad removes PKCS#7 padding.
 func pkcs7Unpad(data []byte, blockSize int) ([]byte, error) {
 	if len(data) == 0 {

@@ -80,6 +80,7 @@ type SyncCipher struct {
 	CollectionIDs  []string    `json:"collectionIds"`
 	FolderID       *string     `json:"folderId"`
 	Name           string      `json:"name"`
+	Key            *string     `json:"key"`
 	DeletedDate    *string     `json:"deletedDate"`
 	Notes          *string     `json:"notes"`
 	Login          *SyncLogin  `json:"login"`
@@ -588,6 +589,22 @@ func (ac *APIClient) Sync(ctx context.Context) ([]DecryptedItem, SyncNameMaps, [
 				}
 				continue
 			}
+		}
+
+		// Newer clients give every cipher its own key and wrap it with the vault
+		// key above. Fields of such a cipher are encrypted with that per-item
+		// key, so trying the user/org key directly fails with a MAC error.
+		if c.Key != nil && strings.TrimSpace(*c.Key) != "" {
+			cipherKey, err := UnwrapCipherKey(*c.Key, decryptKey)
+			if err != nil {
+				logger.Debug.Printf("Failed to unwrap cipher key for %s: %v", c.ID, err)
+				if c.ID != "" {
+					failed = append(failed, newFailedCipher(c))
+				}
+				continue
+			}
+			logger.Debug.Printf("Unwrapped own key for cipher %s", c.ID)
+			decryptKey = cipherKey
 		}
 
 		item, err := decryptCipher(c, decryptKey)

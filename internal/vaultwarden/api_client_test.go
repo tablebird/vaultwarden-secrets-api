@@ -997,3 +997,101 @@ func TestSync_SSHPrivateKeyDecryptFailureFailsTheCipher(t *testing.T) {
 		t.Fatalf("items=%d failed=%v; want the SSH cipher marked failed", len(items), failed)
 	}
 }
+
+func TestUnwrapCipherKey(t *testing.T) {
+	userKey := testUserKey()
+	wrongKey := testOrgKey()
+	cipherKey := SymmetricKey{
+		EncKey: bytes.Repeat([]byte{0x11}, 32),
+		MacKey: bytes.Repeat([]byte{0x22}, 32),
+	}
+
+	blob := append(append([]byte{}, cipherKey.EncKey...), cipherKey.MacKey...)
+	wrapped, err := encryptType2CipherBytes(blob, userKey)
+	if err != nil {
+		t.Fatalf("encryptType2CipherBytes: %v", err)
+	}
+
+	got, err := UnwrapCipherKey(wrapped, userKey)
+	if err != nil {
+		t.Fatalf("UnwrapCipherKey() error: %v", err)
+	}
+	if !bytes.Equal(got.EncKey, cipherKey.EncKey) || !bytes.Equal(got.MacKey, cipherKey.MacKey) {
+		t.Fatalf("UnwrapCipherKey() = %x/%x, want %x/%x", got.EncKey, got.MacKey, cipherKey.EncKey, cipherKey.MacKey)
+	}
+
+	if _, err := UnwrapCipherKey(wrapped, wrongKey); err == nil {
+		t.Error("UnwrapCipherKey() with the wrong vault key succeeded; want a MAC failure")
+	}
+	if _, err := UnwrapCipherKey("not-a-cipher-string", userKey); err == nil {
+		t.Error("UnwrapCipherKey() with malformed input succeeded; want an error")
+	}
+}
+
+func TestSync_CipherWithOwnKeyDecryptsFields(t *testing.T) {
+	userKey := testUserKey()
+	cipherKey := SymmetricKey{
+		EncKey: bytes.Repeat([]byte{0x33}, 32),
+		MacKey: bytes.Repeat([]byte{0x44}, 32),
+	}
+	blob := append(append([]byte{}, cipherKey.EncKey...), cipherKey.MacKey...)
+	wrapped, err := encryptType2CipherBytes(blob, userKey)
+	if err != nil {
+		t.Fatalf("encryptType2CipherBytes: %v", err)
+	}
+
+	wrappedName := mustEncryptType2Cipher(t, "wrapped-item", cipherKey)
+	wrappedUser := mustEncryptType2Cipher(t, "alice", cipherKey)
+	wrappedPass := mustEncryptType2Cipher(t, "pw", cipherKey)
+	// Control: a legacy cipher without its own key must still use the vault key.
+	plainName := mustEncryptType2Cipher(t, "plain-item", userKey)
+
+	resp := SyncResponse{
+		Ciphers: []SyncCipher{
+			{
+				ID:   "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+				Type: CipherTypeLogin,
+				Name: wrappedName,
+				Key:  &wrapped,
+				Login: &SyncLogin{
+					Username: &wrappedUser,
+					Password: &wrappedPass,
+				},
+			},
+			{
+				ID:   "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+				Type: CipherTypeLogin,
+				Name: plainName,
+			},
+		},
+	}
+	body, err := json.Marshal(resp)
+	if err != nil {
+		t.Fatalf("marshal sync response: %v", err)
+	}
+
+	items, _, failed, err := serveRawSync(t, string(body)).Sync(t.Context())
+	if err != nil {
+		t.Fatalf("Sync() error: %v", err)
+	}
+	if len(failed) != 0 {
+		t.Fatalf("failed ciphers = %v, want none", failed)
+	}
+	if len(items) != 2 {
+		t.Fatalf("got %d items, want 2", len(items))
+	}
+
+	var found bool
+	for _, item := range items {
+		if item.ID != "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" {
+			continue
+		}
+		found = true
+		if item.Name != "wrapped-item" || item.Username != "alice" || item.Password != "pw" {
+			t.Errorf("decrypted item = %q/%q/%q, want wrapped-item/alice/pw", item.Name, item.Username, item.Password)
+		}
+	}
+	if !found {
+		t.Fatal("wrapped cipher missing from decrypted items")
+	}
+}
