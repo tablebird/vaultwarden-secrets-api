@@ -67,49 +67,78 @@ func denyCaching(c *fiber.Ctx) {
 	c.Set(fiber.HeaderPragma, "no-cache")
 }
 
-// GetSecret handles GET /secret/:name.
-func (h *Handler) GetSecret(c *fiber.Ctx) error {
-	denyCaching(c)
-
+// prepareLookup validates the name of a secret-serving endpoint and applies
+// the authenticated key's scope to the filter. On failure it has already
+// written the HTTP response and reports false.
+func (h *Handler) prepareLookup(c *fiber.Ctx) (string, vaultwarden.SecretFilter, bool) {
 	secretName, err := decodeSecretPathParam(c.Params("name"))
 	if err != nil {
 		logger.Warn.Printf("Invalid secret path encoding from IP: %s", realip.FromCtx(c))
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+		_ = c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
 			"error": "invalid secret name format",
 		})
+		return "", vaultwarden.SecretFilter{}, false
 	}
 
 	if secretName == "" {
 		logger.Warn.Println("Secret name not provided")
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+		_ = c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
 			"error": "secret name is required",
 		})
+		return "", vaultwarden.SecretFilter{}, false
 	}
 
 	if !validators.IsValidSecretName(secretName) {
 		logger.Warn.Printf("Invalid secret name format attempted from IP: %s", realip.FromCtx(c))
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+		_ = c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
 			"error": "invalid secret name format",
 		})
+		return "", vaultwarden.SecretFilter{}, false
 	}
 
+	filter, ok := h.prepareFilters(c, secretName)
+	if !ok {
+		return "", vaultwarden.SecretFilter{}, false
+	}
+
+	return secretName, filter, true
+}
+
+// prepareFilters parses the client's query filters and applies the
+// authenticated key's scope. name is only used for the denial log line and may
+// be empty for UUID-addressed lookups.
+func (h *Handler) prepareFilters(c *fiber.Ctx, name string) (vaultwarden.SecretFilter, bool) {
 	filter, err := h.parseSecretFilters(c)
 	if err != nil {
 		// Don't leak information about existence of correct filters
 		// Security through obscurity ;)
 		logger.Warn.Printf("Invalid secret filters attempted from IP: %s - %v", realip.FromCtx(c), err)
-		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{
+		_ = c.Status(fiber.StatusNotFound).JSON(fiber.Map{
 			"error": "secret not found",
 		})
+		return vaultwarden.SecretFilter{}, false
 	}
 
 	// Enforce the authenticated key's scope server-side, regardless of query filters.
 	if denial, ok := h.applyKeyScope(c, &filter); !ok {
 		logger.Warn.Printf("Secret lookup denied for %q (%s, IP %s): %s",
-			secretName, describeKey(c), realip.FromCtx(c), denial)
-		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{
+			name, describeKey(c), realip.FromCtx(c), denial)
+		_ = c.Status(fiber.StatusNotFound).JSON(fiber.Map{
 			"error": "secret not found",
 		})
+		return vaultwarden.SecretFilter{}, false
+	}
+
+	return filter, true
+}
+
+// GetSecret handles GET /secret/:name.
+func (h *Handler) GetSecret(c *fiber.Ctx) error {
+	denyCaching(c)
+
+	secretName, filter, ok := h.prepareLookup(c)
+	if !ok {
+		return nil
 	}
 
 	value, err := h.vaultClient.GetSecret(secretName, filter)
@@ -124,6 +153,86 @@ func (h *Handler) GetSecret(c *fiber.Ctx) error {
 		"name":  secretName,
 		"value": value,
 	})
+}
+
+// GetTOTP handles GET /totp/:name. It returns the current code generated from
+// the item's TOTP seed, without ever exposing the seed itself.
+func (h *Handler) GetTOTP(c *fiber.Ctx) error {
+	denyCaching(c)
+
+	secretName, filter, ok := h.prepareLookup(c)
+	if !ok {
+		return nil
+	}
+
+	code, err := h.vaultClient.GetTOTP(secretName, filter)
+	if err != nil {
+		logTOTPLookupFailure(c, secretName, err)
+		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{
+			"error": "secret not found",
+		})
+	}
+
+	return c.JSON(fiber.Map{
+		"name":      secretName,
+		"totp":      code.Code,
+		"period":    code.Period,
+		"remaining": code.Remaining,
+	})
+}
+
+// GetTOTPByID handles GET /totp/id/:uuid. It addresses the cipher directly so
+// a caller can bypass ambiguous or unusual item names.
+func (h *Handler) GetTOTPByID(c *fiber.Ctx) error {
+	denyCaching(c)
+
+	raw := strings.TrimSpace(c.Params("uuid"))
+	parsed, err := uuid.Parse(raw)
+	if err != nil {
+		logger.Warn.Printf("Invalid cipher UUID from IP: %s", realip.FromCtx(c))
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+			"error": "invalid cipher id",
+		})
+	}
+	id := parsed.String()
+
+	filter, ok := h.prepareFilters(c, id)
+	if !ok {
+		return nil
+	}
+
+	code, err := h.vaultClient.GetTOTPByID(id, filter)
+	if err != nil {
+		logTOTPLookupFailure(c, id, err)
+		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{
+			"error": "secret not found",
+		})
+	}
+
+	return c.JSON(fiber.Map{
+		"id":        id,
+		"totp":      code.Code,
+		"period":    code.Period,
+		"remaining": code.Remaining,
+	})
+}
+
+// logTOTPLookupFailure records a TOTP miss without leaking why to the caller.
+// The response stays identical to a secret miss so a key cannot enumerate the
+// vault by probing /totp for names it cannot see.
+func logTOTPLookupFailure(c *fiber.Ctx, secretName string, err error) {
+	var lookupErr *vaultwarden.SecretLookupError
+	switch {
+	case errors.As(err, &lookupErr):
+		logger.Warn.Printf("TOTP lookup failed for %q (%s, IP %s): %s",
+			secretName, describeKey(c), realip.FromCtx(c), lookupErr.Diagnosis())
+	case errors.Is(err, vaultwarden.ErrNoTOTP):
+		logger.Warn.Printf("TOTP lookup failed for %q (%s, IP %s): item has no TOTP secret",
+			secretName, describeKey(c), realip.FromCtx(c))
+	default:
+		logger.Error.Printf("TOTP lookup failed for %q (%s, IP %s): %v",
+			secretName, describeKey(c), realip.FromCtx(c), err)
+	}
 }
 
 // logSecretLookupFailure records why a lookup missed, for the operator only.

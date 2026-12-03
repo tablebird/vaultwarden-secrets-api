@@ -1086,3 +1086,99 @@ func TestExtractSecret_SSHPrivateKeyWinsOverFieldsAndNotes(t *testing.T) {
 		t.Errorf("extractSecret() = %q, want the login password to keep precedence", got)
 	}
 }
+
+func TestGetTOTP(t *testing.T) {
+	t.Parallel()
+
+	items := map[string]DecryptedItem{
+		"c1": {ID: "c1", Name: "github", TOTP: rfcSecret},
+		"c2": {ID: "c2", Name: "no-totp", Password: "pw"},
+	}
+	client := NewClient(nil, 0, WithState(items, emptySyncNameMaps()))
+
+	code, err := client.GetTOTP("github", SecretFilter{})
+	if err != nil {
+		t.Fatalf("GetTOTP: %v", err)
+	}
+	if len(code.Code) != 6 {
+		t.Errorf("code = %q, want 6 digits", code.Code)
+	}
+	for _, r := range code.Code {
+		if r < '0' || r > '9' {
+			t.Errorf("code = %q, want digits only", code.Code)
+		}
+	}
+
+	_, err = client.GetTOTP("no-totp", SecretFilter{})
+	if !errors.Is(err, ErrNoTOTP) {
+		t.Errorf("item without a seed: error = %v, want ErrNoTOTP", err)
+	}
+
+	_, err = client.GetTOTP("github", SecretFilter{OrganizationIDs: []string{testOrgID}})
+	var lookupErr *SecretLookupError
+	if !errors.As(err, &lookupErr) {
+		t.Errorf("out-of-scope item: error = %T, want *SecretLookupError", err)
+	}
+}
+
+func TestDecryptCipher_TOTP(t *testing.T) {
+	t.Parallel()
+
+	key := testUserKey()
+	name := mustEncryptType2Cipher(t, "github", key)
+	username := mustEncryptType2Cipher(t, "alice", key)
+	password := mustEncryptType2Cipher(t, "pw", key)
+	seed := mustEncryptType2Cipher(t, rfcSecret, key)
+
+	cipher := SyncCipher{
+		ID:   "c1",
+		Type: CipherTypeLogin,
+		Name: name,
+		Login: &SyncLogin{
+			Username: &username,
+			Password: &password,
+			Totp:     &seed,
+		},
+	}
+
+	item, err := decryptCipher(cipher, key)
+	if err != nil {
+		t.Fatalf("decryptCipher: %v", err)
+	}
+	if item.TOTP != rfcSecret {
+		t.Errorf("TOTP = %q, want %q", item.TOTP, rfcSecret)
+	}
+	if item.Username != "alice" || item.Password != "pw" {
+		t.Errorf("username/password = %q/%q, want alice/pw", item.Username, item.Password)
+	}
+}
+
+func TestGetTOTPByID(t *testing.T) {
+	t.Parallel()
+
+	const (
+		id   = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+		seed = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+	)
+	items := map[string]DecryptedItem{
+		id: {ID: id, Name: "weird name / with spaces", TOTP: seed},
+	}
+	c := NewClient(nil, 0, WithState(items, emptySyncNameMaps()))
+
+	code, err := c.GetTOTPByID(strings.ToUpper(id), SecretFilter{})
+	if err != nil {
+		t.Fatalf("GetTOTPByID: %v", err)
+	}
+	if len(code.Code) != 6 {
+		t.Errorf("code = %q, want 6 digits", code.Code)
+	}
+
+	_, err = c.GetTOTPByID("00000000-0000-4000-8000-000000000000", SecretFilter{})
+	var lookupErr *SecretLookupError
+	if !errors.As(err, &lookupErr) {
+		t.Fatalf("miss error = %T, want *SecretLookupError", err)
+	}
+	if !strings.Contains(lookupErr.Diagnosis(), "no item with cipher UUID") {
+		t.Errorf("diagnosis = %q, want a UUID-specific reason", lookupErr.Diagnosis())
+	}
+}

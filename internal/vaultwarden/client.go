@@ -111,6 +111,7 @@ func (c *Client) Initialize() error {
 // both the client filter and the scope, so a client filter can only narrow within the
 // scope, never widen beyond it. Empty plural slices impose no constraint.
 type SecretFilter struct {
+	ItemID         string
 	OrganizationID string
 	CollectionID   string
 	FolderID       string
@@ -138,6 +139,9 @@ func intersectsFold(a, b []string) bool {
 }
 
 func matchesSecretFilter(item DecryptedItem, f SecretFilter) bool {
+	if f.ItemID != "" && !strings.EqualFold(item.ID, f.ItemID) {
+		return false
+	}
 	if f.OrganizationID != "" && !strings.EqualFold(item.OrganizationID, f.OrganizationID) {
 		return false
 	}
@@ -200,6 +204,11 @@ func selectMatch(candidates []DecryptedItem, kind string, pred func(DecryptedIte
 // fields too. That is acceptable because %#v of an error is a server-side log
 // concern, where the detail is permitted anyway; a JSON response is not.
 type SecretLookupError struct {
+	// byID records that the caller addressed a cipher UUID directly instead of
+	// a name; id is that UUID (never a secret value).
+	byID    bool
+	id      string
+	inCache bool
 	// cached is how many items the vault cache holds.
 	cached int
 	// visible is how many of them the caller's scope and filters left.
@@ -223,6 +232,14 @@ func (e *SecretLookupError) Error() string { return "secret not found" }
 // never sent to a client.
 func (e *SecretLookupError) Diagnosis() string {
 	switch {
+	case e.byID && !e.inCache:
+		return fmt.Sprintf(
+			"no item with cipher UUID %s in the vault cache; %d of %d items were visible to this key (the cipher may be trashed, undecryptable, or belong to a different account)",
+			e.id, e.visible, e.cached)
+	case e.byID:
+		return fmt.Sprintf(
+			"item with cipher UUID %s is outside this key's scope or the request filters; %d of %d items were visible",
+			e.id, e.visible, e.cached)
 	case e.cached == 0:
 		return "the vault cache is empty; the first sync may not have completed"
 	case e.hiddenNameMatches > 0:
@@ -243,21 +260,16 @@ func (e *SecretLookupError) Diagnosis() string {
 	}
 }
 
-// GetSecret retrieves a decrypted secret by name.
-// It searches by exact name (case-insensitive), then falls back to partial match
-// unless strict matching is enabled.
+// findItem resolves a name to a cached item, using the same exact-then-partial
+// rule for every served field. The caller must not hold c.mu.
 //
 // Candidates are sorted by cipher id so that repeating a request returns the
-// same secret: ranging over the item map directly made the winner depend on Go's
+// same item: ranging over the item map directly made the winner depend on Go's
 // randomized map iteration order (#30).
 //
 // A miss returns *SecretLookupError, which carries why for the log without
 // putting it anywhere a client can read.
-func (c *Client) GetSecret(name string, filter SecretFilter) (string, error) {
-	if name == "" {
-		return "", fmt.Errorf("secret name cannot be empty")
-	}
-
+func (c *Client) findItem(name string, filter SecretFilter) (DecryptedItem, error) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
@@ -275,7 +287,7 @@ func (c *Client) GetSecret(name string, filter SecretFilter) (string, error) {
 	if item, ok := selectMatch(candidates, "exactly", func(item DecryptedItem) bool {
 		return strings.EqualFold(item.Name, name)
 	}); ok {
-		return extractSecret(item), nil
+		return item, nil
 	}
 
 	// Case 2: Partial match, opt-out via strict matching.
@@ -283,12 +295,94 @@ func (c *Client) GetSecret(name string, filter SecretFilter) (string, error) {
 		if item, ok := selectMatch(candidates, "partially", func(item DecryptedItem) bool {
 			return strings.Contains(strings.ToLower(item.Name), key)
 		}); ok {
-			logger.Debug.Printf("Partial match found for secret lookup")
-			return extractSecret(item), nil
+			logger.Debug.Printf("Partial match found for item lookup")
+			return item, nil
 		}
 	}
 
-	return "", c.lookupFailure(name, key, len(candidates), filter)
+	return DecryptedItem{}, c.lookupFailure(name, key, len(candidates), filter)
+}
+
+// GetSecret retrieves a decrypted secret by name.
+func (c *Client) GetSecret(name string, filter SecretFilter) (string, error) {
+	if name == "" {
+		return "", fmt.Errorf("secret name cannot be empty")
+	}
+
+	item, err := c.findItem(name, filter)
+	if err != nil {
+		return "", err
+	}
+	return extractSecret(item), nil
+}
+
+// GetTOTP generates the current TOTP code for the named login item.
+// The seed is only ever held decrypted in memory; the code is computed at
+// request time and no seed is written to logs or responses.
+func (c *Client) GetTOTP(name string, filter SecretFilter) (TOTPCode, error) {
+	if name == "" {
+		return TOTPCode{}, fmt.Errorf("secret name cannot be empty")
+	}
+
+	item, err := c.findItem(name, filter)
+	if err != nil {
+		return TOTPCode{}, err
+	}
+	return generateTOTPForItem(item)
+}
+
+// generateTOTPForItem generates a code and attaches the cipher id to any
+// failure, so the operator can tell which item is missing a usable seed
+// without the error text ever carrying the seed itself.
+func generateTOTPForItem(item DecryptedItem) (TOTPCode, error) {
+	code, err := GenerateTOTP(item.TOTP, time.Now())
+	if err != nil {
+		return TOTPCode{}, fmt.Errorf("cipher %s: %w", item.ID, err)
+	}
+	return code, nil
+}
+
+// visibleCount reports how many cached items survive a filter. Callers hold c.mu.
+func (c *Client) visibleCount(filter SecretFilter) int {
+	n := 0
+	for _, item := range c.items {
+		if matchesSecretFilter(item, filter) {
+			n++
+		}
+	}
+	return n
+}
+
+// GetTOTPByID generates a TOTP code for a cipher addressed by its UUID.
+// This bypasses name matching entirely: a renamed item, a duplicate name or a
+// name containing punctuation still resolves to exactly one vault item.
+func (c *Client) GetTOTPByID(id string, filter SecretFilter) (TOTPCode, error) {
+	if id == "" {
+		return TOTPCode{}, fmt.Errorf("cipher id cannot be empty")
+	}
+
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	item, ok := c.items[strings.ToLower(id)]
+	if !ok {
+		return TOTPCode{}, &SecretLookupError{
+			byID:    true,
+			id:      id,
+			cached:  len(c.items),
+			visible: c.visibleCount(filter),
+		}
+	}
+	if !matchesSecretFilter(item, filter) {
+		return TOTPCode{}, &SecretLookupError{
+			byID:    true,
+			id:      id,
+			inCache: true,
+			cached:  len(c.items),
+			visible: c.visibleCount(filter),
+		}
+	}
+	return generateTOTPForItem(item)
 }
 
 // lookupFailure describes a miss for the log. Callers hold c.mu, and key is the
@@ -339,7 +433,69 @@ func (c *Client) lookupFailure(name, key string, visible int, filter SecretFilte
 		}
 	}
 
+	// With DEBUG=true, show the operator a few names that share a token with
+	// the request. Names are already logged on failed lookups at default level;
+	// values never are. This makes a plain name mismatch (e.g. asking for a
+	// domain instead of the item name) diagnosable without a vault dump.
+	if e.hiddenNameMatches == 0 {
+		c.logNearNameMatchesLocked(name)
+	}
+
 	return e
+}
+
+// logNearNameMatchesLocked logs up to five item names sharing an alphanumeric
+// token with the requested name. Callers hold c.mu.
+func (c *Client) logNearNameMatchesLocked(name string) {
+	tokens := nameTokens(name)
+	if len(tokens) == 0 {
+		return
+	}
+
+	type hint struct {
+		id   string
+		name string
+	}
+	var hints []hint
+	for _, item := range c.items {
+		lower := strings.ToLower(item.Name)
+		for token := range tokens {
+			if strings.Contains(lower, token) {
+				hints = append(hints, hint{id: item.ID, name: item.Name})
+				break
+			}
+		}
+	}
+	sort.Slice(hints, func(i, j int) bool { return hints[i].id < hints[j].id })
+
+	const maxHints = 5
+	if len(hints) > maxHints {
+		hints = hints[:maxHints]
+	}
+	if len(hints) == 0 {
+		return
+	}
+
+	parts := make([]string, 0, len(hints))
+	for _, h := range hints {
+		parts = append(parts, fmt.Sprintf("%s (%s)", h.name, h.id))
+	}
+	logger.Debug.Printf("Possible name mismatch for failed lookup %q; closest visible item names: %s",
+		name, strings.Join(parts, "; "))
+}
+
+// nameTokens splits a name into lowercased alphanumeric words for near-match
+// diagnostics. Unicode names are kept whole: matching itself is literal, and
+// this hint only needs to catch common ASCII punctuation differences.
+func nameTokens(name string) map[string]struct{} {
+	words := strings.FieldsFunc(strings.ToLower(name), func(r rune) bool {
+		return (r < 'a' || r > 'z') && (r < '0' || r > '9')
+	})
+	out := make(map[string]struct{}, len(words))
+	for _, word := range words {
+		out[word] = struct{}{}
+	}
+	return out
 }
 
 // ClearCache triggers a fresh vault sync.
@@ -438,6 +594,23 @@ func (c *Client) syncVault() error {
 		logger.Warn.Printf(
 			"Sync completed with %d cipher(s) that failed to decrypt; %d served stale from the previous cache",
 			len(failed), retained)
+	}
+
+	withTOTP, loginWithoutTOTP := 0, 0
+	var totpIDs []string
+	for _, item := range newItems {
+		if item.TOTP != "" {
+			withTOTP++
+			totpIDs = append(totpIDs, item.ID)
+		} else if item.Type == CipherTypeLogin {
+			loginWithoutTOTP++
+		}
+	}
+	sort.Strings(totpIDs)
+	logger.Debug.Printf("TOTP summary: %d item(s) with a seed, %d login item(s) without one",
+		withTOTP, loginWithoutTOTP)
+	if withTOTP > 0 {
+		logger.Debug.Printf("Ciphers with a TOTP seed: %s", strings.Join(totpIDs, ", "))
 	}
 
 	return nil

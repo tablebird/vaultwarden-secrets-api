@@ -63,6 +63,97 @@ func testVaultItems() map[string]vaultwarden.DecryptedItem {
 	}
 }
 
+func TestGetTOTP(t *testing.T) {
+	const (
+		fullKey = "full-access-key-for-gettotp-test-00000"
+		seed    = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+	)
+
+	items := map[string]vaultwarden.DecryptedItem{
+		"cipher-1": {ID: "cipher-1", Name: "github", TOTP: seed},
+		"cipher-2": {ID: "cipher-2", Name: "no-totp", Password: "pw"},
+	}
+	h := NewHandler(vaultwarden.NewClient(nil, 0, vaultwarden.WithState(items, testNameMaps())))
+	app := fiber.New()
+	app.Use(auth.Middleware(auth.NewStore([]auth.APIKey{{Name: "full", Key: fullKey}})))
+	app.Get("/totp/:name", h.GetTOTP)
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/totp/github", nil)
+	req.Header.Set("Authorization", "Bearer "+fullKey)
+	resp, err := app.Test(req, -1)
+	if err != nil {
+		t.Fatalf("app.Test: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("status = %d, body = %s", resp.StatusCode, body)
+	}
+	if got := resp.Header.Get(fiber.HeaderCacheControl); !strings.Contains(got, "no-store") {
+		t.Errorf("Cache-Control = %q, want no-store", got)
+	}
+
+	var body struct {
+		Name      string `json:"name"`
+		TOTP      string `json:"totp"`
+		Period    int    `json:"period"`
+		Remaining int    `json:"remaining"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if body.Name != "github" || len(body.TOTP) != 6 || body.Period != 30 {
+		t.Errorf("response = %+v, want a 6-digit code with a 30s period", body)
+	}
+	if body.Remaining < 1 || body.Remaining > 30 {
+		t.Errorf("remaining = %d, want 1..30", body.Remaining)
+	}
+	if strings.Contains(string(mustReadBody(t, app, fullKey, "/totp/github")), seed) {
+		t.Error("response leaked the TOTP seed")
+	}
+
+	for _, tc := range []struct {
+		name string
+		path string
+		key  string
+	}{
+		{"missing item", "/totp/missing-item", fullKey},
+		{"item without seed", "/totp/no-totp", fullKey},
+		{"unauthenticated", "/totp/github", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, tc.path, nil)
+			if tc.key != "" {
+				req.Header.Set("Authorization", "Bearer "+tc.key)
+			}
+			resp, err := app.Test(req, -1)
+			if err != nil {
+				t.Fatalf("app.Test: %v", err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				t.Errorf("status = 200, want a failure for %s", tc.name)
+			}
+		})
+	}
+}
+
+func mustReadBody(t *testing.T, app *fiber.App, key, path string) []byte {
+	t.Helper()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil)
+	req.Header.Set("Authorization", "Bearer "+key)
+	resp, err := app.Test(req, -1)
+	if err != nil {
+		t.Fatalf("app.Test: %v", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	return body
+}
+
 func acquireTestCtx(t *testing.T, query string) (*fiber.App, *fiber.Ctx) {
 	t.Helper()
 	app := fiber.New()
@@ -782,5 +873,54 @@ func TestGetSecretWithoutAuthMiddlewareIsCalledOut(t *testing.T) {
 	}
 	if strings.Contains(line, "<unnamed>") {
 		t.Errorf("log %q reads as a key without a name, hiding a routing fault", line)
+	}
+}
+
+func TestGetTOTPByID(t *testing.T) {
+	const (
+		fullKey = "full-access-key-for-gettotpbyid-test-0000"
+		id      = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+		seed    = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+	)
+	items := map[string]vaultwarden.DecryptedItem{
+		id: {ID: id, Name: "GitHub / login", TOTP: seed},
+	}
+	h := NewHandler(vaultwarden.NewClient(nil, 0, vaultwarden.WithState(items, testNameMaps())))
+	app := fiber.New()
+	app.Use(auth.Middleware(auth.NewStore([]auth.APIKey{{Name: "full", Key: fullKey}})))
+	app.Get("/totp/id/:uuid", h.GetTOTPByID)
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/totp/id/"+id, nil)
+	req.Header.Set("Authorization", "Bearer "+fullKey)
+	resp, err := app.Test(req, -1)
+	if err != nil {
+		t.Fatalf("app.Test: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("status = %d, body = %s", resp.StatusCode, body)
+	}
+
+	var body struct {
+		ID        string `json:"id"`
+		TOTP      string `json:"totp"`
+		Period    int    `json:"period"`
+		Remaining int    `json:"remaining"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if body.ID != id || len(body.TOTP) != 6 || body.Period != 30 {
+		t.Errorf("response = %+v, want a 6-digit code for %s", body, id)
+	}
+	if body.Remaining < 1 || body.Remaining > 30 {
+		t.Errorf("remaining = %d, want 1..30", body.Remaining)
+	}
+
+	for _, path := range []string{"/totp/id/not-a-uuid"} {
+		if got := mustReadBody(t, app, fullKey, path); !strings.Contains(string(got), "invalid cipher id") {
+			t.Errorf("body = %s, want invalid cipher id", got)
+		}
 	}
 }

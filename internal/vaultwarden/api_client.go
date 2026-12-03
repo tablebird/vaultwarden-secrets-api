@@ -93,6 +93,7 @@ type SyncCipher struct {
 type SyncLogin struct {
 	Username *string `json:"username"`
 	Password *string `json:"password"`
+	Totp     *string `json:"totp"`
 	URI      *string `json:"uri"`
 	URIs     []struct {
 		URI *string `json:"uri"`
@@ -465,6 +466,55 @@ func newFailedCipher(c SyncCipher) FailedCipher {
 	return f
 }
 
+// logSyncLoginKeys inspects the raw sync payload and reports, by key name only,
+// whether the server actually sent a totp field. No values are logged. This
+// distinguishes "the server never sent it" from "the client failed to decrypt it".
+func logSyncLoginKeys(body []byte) {
+	var probe struct {
+		Ciphers []map[string]json.RawMessage `json:"ciphers"`
+	}
+	if err := json.Unmarshal(body, &probe); err != nil {
+		return
+	}
+
+	withLogin, withTotp := 0, 0
+	shapes := map[string]int{}
+	for _, cipher := range probe.Ciphers {
+		rawLogin, ok := cipher["login"]
+		if !ok || string(rawLogin) == "null" {
+			continue
+		}
+		var login map[string]json.RawMessage
+		if err := json.Unmarshal(rawLogin, &login); err != nil {
+			continue
+		}
+		withLogin++
+		if v, ok := login["totp"]; ok && string(v) != "null" {
+			withTotp++
+		}
+		keys := make([]string, 0, len(login))
+		for k := range login {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		shapes[strings.Join(keys, ",")]++
+	}
+
+	logger.Debug.Printf(
+		"Sync login shape: %d cipher(s) with a login object, %d carrying a non-null totp field",
+		withLogin, withTotp)
+
+	summaries := make([]string, 0, len(shapes))
+	for shape, count := range shapes {
+		summaries = append(summaries, fmt.Sprintf("%dx [%s]", count, shape))
+	}
+	sort.Strings(summaries)
+	if len(summaries) > 12 {
+		summaries = summaries[:12]
+	}
+	logger.Debug.Printf("Sync login key shapes (names only): %s", strings.Join(summaries, "; "))
+}
+
 // Sync fetches and decrypts all vault items and returns them along with maps of decrypted
 // organization, folder, and collection names, plus the ciphers that failed to decrypt and
 // their current placement (trashed ciphers are skipped, not failures). The failure list is
@@ -536,10 +586,16 @@ func (ac *APIClient) Sync(ctx context.Context) ([]DecryptedItem, SyncNameMaps, [
 		return nil, emptySyncNameMaps(), nil, fmt.Errorf("sync failed (HTTP %d): %s", resp.StatusCode, string(body))
 	}
 
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, emptySyncNameMaps(), nil, fmt.Errorf("read sync response: %w", err)
+	}
+
 	var syncResp SyncResponse
-	if err := json.NewDecoder(resp.Body).Decode(&syncResp); err != nil {
+	if err := json.Unmarshal(body, &syncResp); err != nil {
 		return nil, emptySyncNameMaps(), nil, fmt.Errorf("decode sync response: %w", err)
 	}
+	logSyncLoginKeys(body)
 
 	// Decrypt org keys if organizations are present.
 	orgKeys := make(map[string]SymmetricKey)
@@ -647,6 +703,7 @@ type DecryptedItem struct {
 	Name           string
 	Username       string
 	Password       string
+	TOTP           string // decrypted TOTP seed (plain base32 or otpauth:// URI)
 	SSHPrivateKey  string
 	Notes          string
 	URI            string
@@ -688,6 +745,14 @@ func decryptCipher(c SyncCipher, key SymmetricKey) (DecryptedItem, error) {
 			if err != nil {
 				return item, fmt.Errorf("decrypt password: %w", err)
 			}
+		}
+		if c.Login.Totp != nil {
+			item.TOTP, err = DecryptStr(*c.Login.Totp, key)
+			if err != nil {
+				return item, fmt.Errorf("decrypt totp: %w", err)
+			}
+		} else {
+			logger.Debug.Printf("Cipher %s has no totp field in the sync response", c.ID)
 		}
 		// Username and URI are never served as a secret, so a failure on them is
 		// noted rather than fatal: it would only widen the blast radius.

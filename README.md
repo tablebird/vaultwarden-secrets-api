@@ -33,7 +33,7 @@ Formerly *Vaultwarden-API*. The Docker image keeps its name, `ghcr.io/turbootzz/
 **How it works under the hood:**
 1. Authenticates with Vaultwarden using your master password (same as the web vault)
 2. Derives encryption keys using PBKDF2-SHA256 or Argon2id (server-negotiated)
-3. Decrypts your vault items in-memory using AES-256-CBC
+3. Decrypts your vault items in-memory using AES-256-CBC — including each cipher's own wrapped key, which newer clients use to encrypt item fields
 4. Serves secrets via a simple REST API with API key authentication
 5. Periodically re-syncs the vault and auto-refreshes auth tokens
 
@@ -68,6 +68,24 @@ curl -H "Authorization: Bearer YOUR_API_KEY" \
 
 That's it. Your app reads secrets from the API instead of `.env` files.
 
+### 3. Fetch a TOTP code
+
+```bash
+curl -H "Authorization: Bearer YOUR_API_KEY" \
+     http://localhost:8080/totp/GITHUB
+```
+
+```json
+{
+  "name": "GITHUB",
+  "totp": "123456",
+  "period": 30,
+  "remaining": 12
+}
+```
+
+`totp` is generated from the item's encrypted authenticator seed at request time. The seed itself is never returned. `remaining` is the number of seconds the code stays valid; `period` is the configured step size. The endpoint accepts the same organization/collection/folder filters and the same API-key scopes as `/secret/:name`.
+
 ## Setting Up Your Secrets in Vaultwarden
 
 The API reads regular Vaultwarden/Bitwarden vault items. No special format needed — just create login items like you normally would.
@@ -97,6 +115,12 @@ You can also use **custom fields** or **notes** — the API returns the most rel
 
 **SSH keys** work too: for an SSH key item the API returns the private key, including its trailing newline.
 
+**TOTP** works too. Put the authenticator secret in the item's **TOTP / Authenticator key** field (Vaultwarden unlocks this feature for free), then call `GET /totp/:name`. Plain base32 secrets, `otpauth://totp/...` URIs (including `algorithm`, `digits` and `period`) and `steam://` secrets are supported.
+
+The built-in web-vault field is stored as `login.totp` inside the encrypted cipher. The API decrypts it with the cipher's own key (unwrapped using the user or organization key) and generates a standard RFC 6238 code.
+
+If the name is ambiguous, unusual, or simply doesn't match, address the cipher by UUID instead: open the item in the web vault and copy the UUID from the address bar (`/vault?id=<uuid>`), then call `GET /totp/id/<uuid>`. This bypasses name matching entirely — the response contains the current code, not the seed.
+
 > **Tip:** Name your items exactly like you'd name environment variables. It makes the mental mapping easy: `DATABASE_URL` in Vaultwarden = `DATABASE_URL` in your app.
 
 **Secret names** can use any printable ASCII character, up to 255 characters. They can't start or end with a space or contain `..`. URL-encode spaces and reserved characters in the path: `Database (prod)` → `/secret/Database%20(prod)`. Names containing `%` can't be fetched: the path is decoded until it stops changing, so double-encoded requests keep working, and a `%41` in a name would be read as `A`.
@@ -107,6 +131,8 @@ You can also use **custom fields** or **notes** — the API returns the most rel
 |--------|------|------|-------------|
 | `GET` | `/health` | No | Health check |
 | `GET` | `/secret/:name` | API Key | Fetch a secret by name |
+| `GET` | `/totp/:name` | API Key | Generate the current TOTP code for a login item |
+| `GET` | `/totp/id/:uuid` | API Key | Generate the current TOTP code, addressing the cipher by UUID |
 | `POST` | `/refresh` | API Key | Force vault re-sync |
 
 ## Configuration
@@ -312,8 +338,9 @@ resp, _ := http.DefaultClient.Do(req)
 - **No capabilities** (`cap_drop: ALL`)
 - **Security headers** via Helmet middleware
 - **Spoof-resistant client IP** — see [Client IP behind a proxy](#client-ip-behind-a-proxy)
-- **No caching or compression of secret responses** — `GET /secret/:name` answers carry `Cache-Control: no-store` and are excluded from response compression, so a secret is neither storable by an intermediary nor measurable through compressed length
-- **No secret values in logs** — secret values are never written to logs at any level; vault items are referenced by UUID
+- **No caching or compression of secret responses** — `GET /secret/:name` and `GET /totp/:name` answers carry `Cache-Control: no-store` and are excluded from response compression, so a secret or code is neither storable by an intermediary nor measurable through compressed length
+- **TOTP seeds stay encrypted at rest** — the decrypted seed is only held in memory to generate a code on demand; the response contains the short-lived code, never the seed. Keep the API host's clock in sync (NTP), otherwise generated codes will drift from the service you are logging into
+- **No secret values in logs** — secret values and TOTP codes are never written to logs at any level; vault items are referenced by UUID
 - **Secret names can appear in request-path logs** — several default-level paths log the requested URL or name for `GET /api/secret/:name`: the blocked-IP warning from the IP whitelist, the error handler's log for unmatched routes, and the failed-lookup warning below. Values are still never logged
 - **A 404 tells the caller nothing; the log tells you everything** — see [Diagnosing a failed secret lookup](#diagnosing-a-failed-secret-lookup)
 - Secrets are **decrypted in-memory only** — never written to disk
@@ -563,14 +590,20 @@ However, for each dimension (organization | collection | folder) you can only fi
 |-------|-------|-----|
 | `prelogin failed (HTTP 502)` | Can't reach Vaultwarden | Check `VAULTWARDEN_URL` — is it reachable from the container? |
 | `Two factor required` | Account has 2FA enabled | Set `VAULTWARDEN_CLIENT_ID` and `VAULTWARDEN_CLIENT_SECRET` (see [2FA section](#2fa--two-step-login)) |
-| `MAC verification failed` | Wrong password or org-owned items | Normal for individual items shared via organizations — they use a different key. If *every* item fails, see the row below |
+| `MAC verification failed` | Wrong vault password, or the item's own cipher key could not be unwrapped (each cipher has a random 64-byte key wrapped by the user/org key) | This build unwraps `cipher.key` automatically. A single failing item means its key was wrapped under a different org key or the item is corrupt; with `DEBUG=true` look for `Failed to unwrap cipher key for <id>`. If *every* item fails, see the row below |
 | `sync decrypted 0 of N ciphers (M failures), refusing to replace cache` | No usable decryption key for any item — wrong master password, or every item is org-owned and the org key can't be decrypted | Check `VAULTWARDEN_PASSWORD` and that at least one item is decryptable. Rather than serve an empty vault, the service keeps the last good cache — and refuses to start if this happens on the first sync |
 | `missing authorization header` | No Bearer token in request | Add `-H "Authorization: Bearer YOUR_API_KEY"` to your request |
 | `secret not found` | Item name doesn't match, the item is in the trash, or it's out of the key's scope | **The server log says which** — see [Diagnosing a failed secret lookup](#diagnosing-a-failed-secret-lookup). The response is identical for every cause by design |
+| `secret not found` on `/totp/:name`, log says `item has no TOTP secret` | The item exists but the cached copy has no seed. With `DEBUG=true`, the sync log says whether `login.totp` was absent | Add the seed to the item's built-in TOTP field in Vaultwarden, then call `POST /refresh` or wait for the next sync |
+| log says `cipher <id> has no totp field in the sync response` | The sync JSON has no `login.totp` for that item — the seed is not in the built-in TOTP field | Re-save the item in the official web vault so the built-in TOTP field is populated, then `POST /refresh` |
+| log says `no item by that name anywhere in the vault` | The requested path name matched none of the visible items (the domain isn't the item name, the name changed, it's in the trash, or `STRICT_SECRET_MATCH` rejected a partial match). With `DEBUG=true` the log lists a few similarly named items | Use the exact item name from the web vault, or bypass names entirely with `GET /totp/id/<uuid>` |
+| log says `no item with cipher UUID <uuid> in the vault cache` | The UUID is not among the decrypted, non-trashed ciphers — it may be an org/collection ID, an item from another account, or a cipher that failed to decrypt. With `DEBUG=true` look for `Skipping trashed cipher <id>`, `No org key for cipher <id>` or `Failed to decrypt cipher <id>` | Copy the UUID from the item's own edit page (`/vault?id=<uuid>`), restore it from trash if needed, or fix the org/decryption failure shown in the log |
+| every login item logs `has no totp field in the sync response` | The server's `/api/sync` payload has no `totp` key in `login`. Vaultwarden does not strip this field, so the stored cipher itself lacks it — usually the item is not a Login type | With `DEBUG=true`, read the `Sync login key shapes (names only)` line: it lists the actual keys the server sent. Re-open the item in the web vault, confirm its type is **Login** and the seed is in the built-in **Authenticator key (TOTP)** field, save, then `POST /refresh` |
+| TOTP codes are rejected by the target site | Clock drift, or a non-default `algorithm` / `digits` / `period` not encoded in the seed | Enable NTP on the API host; for non-default parameters store the seed as an `otpauth://totp/...` URI with those query params |
 | Container exits immediately | Missing required env vars | Ensure `VAULTWARDEN_URL`, `VAULTWARDEN_EMAIL`, `VAULTWARDEN_PASSWORD`, and one of `API_KEY` / `API_KEYS` / `API_KEYS_FILE` are set |
 | `Background sync failed N times in a row, cache is stale` | Vaultwarden unreachable, or the account credentials are no longer valid | Individual sync failures log a warning; after 3 consecutive failures they escalate to an error. Secrets keep being served from the last successful sync — check `VAULTWARDEN_URL` connectivity and your credentials |
 
-**Debug mode:** Set `DEBUG=true` to see detailed logs (sync results, token refreshes, per-item decrypt failures by UUID). Debug logging itself adds no secret names or values — it references vault items by UUID — but it is verbose, so don't use it in production. Secret values are never logged at any level; secret *names* can appear at default level in blocked-request warnings, routing-error logs, and the failed-lookup warning (see [Diagnosing a failed secret lookup](#diagnosing-a-failed-secret-lookup) and [Security](#security)).
+**Debug mode:** Set `DEBUG=true` to see detailed logs (sync results, token refreshes, per-item decrypt failures by UUID, and a few item names that look similar to a failed lookup). Debug logging never prints secret values or TOTP seeds; it references vault items by UUID except for those name-mismatch hints. It is verbose, so don't use it in production. Secret *names* can also appear at default level in blocked-request warnings, routing-error logs, and the failed-lookup warning (see [Diagnosing a failed secret lookup](#diagnosing-a-failed-secret-lookup) and [Security](#security)).
 
 ## Contributing
 

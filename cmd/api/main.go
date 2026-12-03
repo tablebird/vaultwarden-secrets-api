@@ -149,6 +149,8 @@ func main() {
 	api.Use(auth.Middleware(auth.NewStore(cfg.APIKeys)))
 
 	api.Get("/secret/:name", h.GetSecret)
+	api.Get("/totp/id/:uuid", h.GetTOTPByID)
+	api.Get("/totp/:name", h.GetTOTP)
 	api.Post("/refresh", h.RefreshCache)
 
 	// Graceful shutdown.
@@ -181,12 +183,13 @@ func main() {
 	}
 }
 
-// isSecretPath reports whether a request path reaches the secret endpoint, and
-// so must not be compressed. Matched case-insensitively: fiber's router is
-// case-insensitive by default, so /SECRET/x and /secret/x reach the same
-// handler and both return a secret.
+// isSecretPath reports whether a request path reaches a secret-serving
+// endpoint (/secret or /totp), and so must not be compressed. Matched
+// case-insensitively: fiber's router is case-insensitive by default, so
+// /SECRET/x and /secret/x reach the same handler and both return a secret.
 func isSecretPath(path string) bool {
-	return strings.HasPrefix(strings.ToLower(path), "/secret/")
+	p := strings.ToLower(path)
+	return strings.HasPrefix(p, "/secret/") || strings.HasPrefix(p, "/totp/")
 }
 
 // parseDurationEnv reads a duration from an env var with a fallback.
